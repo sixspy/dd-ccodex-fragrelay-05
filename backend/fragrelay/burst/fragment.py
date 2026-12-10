@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from backend.fragrelay import db
-from backend.fragrelay.burst import bitmap
+from backend.fragrelay.burst import bitmap, total_guard
 from backend.fragrelay.mesh import sessions as mesh_sessions
 from backend.fragrelay.relay import promoter
 
@@ -177,6 +177,19 @@ def rebuild_preview(conn, session_id: int) -> dict[str, Any]:
         "parts": len(rows),
         "expected_total": total,
         "is_complete": is_complete,
+        # cut05：拼包预览进度面必须与完整旗/总片数声明同源，
+        # 已收多于（被拒的）改口总片数时绝不画满进度。
+        "received_count": int(snap.get("received_count", len(rows))),
+        "progress_ratio": snap.get("progress_ratio", 0.0),
+        "progress_percent": snap.get("progress_percent", 0.0),
+        "progress_full": bool(snap.get("progress_full", is_complete)),
+        "overflow": bool(snap.get("overflow", False)),
+        "violation": snap.get("violation"),
+        "declared_total": snap.get("declared_total", total),
+        "accepted_declaration": snap.get("accepted_declaration", True),
+        "last_rejected": snap.get("last_rejected"),
+        "warning": snap.get("warning"),
+        "missing": snap.get("missing", []),
     }
 
 
@@ -223,6 +236,7 @@ def export_session_fragments(session_key: str) -> dict[str, Any]:
             "session": db.row_to_dict(sess),
             "fragments": db.rows_to_dicts(frags),
             "bitmap": bitmap.snapshot(conn, int(sess["id"])),
+            "verdict": total_guard.unified_verdict(conn, int(sess["id"])),
         }
 
 

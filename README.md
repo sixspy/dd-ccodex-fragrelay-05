@@ -38,6 +38,29 @@ pytest
 
 见根目录 `CUTS.md`；`POST /api/cuts/cut01` … `cut15` 默认返回 `pending`。
 
+### cut05 已接线（fragrelay-05，当班选定甲路径 Path A，锁定不混用）
+
+主链路不变量：**声明总片数 < 已收片数时，禁止标完整**。
+
+- 权威总片数在会话首次打开时锁定（`burst_sessions.total_fragments` 与
+  `completeness_bitmaps.total_fragments`）；中途改口一律经
+  `backend/fragrelay/burst/total_guard.py` 判定，缩小声明被拒收且不改权威值，
+  完整旗强制熄灭（`claimed_complete=0 / is_complete=False`），正式报文册零增，
+  仅在 `reassembly_journal` 留 `total_shrink_rejected` / `complete_flag_reconciled` 审计。
+- 总片数声明、完整旗、拼包预览进度三面全部由 `total_guard.unified_verdict` 同源派生；
+  位图快照、`/api/preview/{key}`、`/api/bitmap/board`、cut05 响应共用同一结论，
+  进度按权威总片数计算并封顶 100%，已收多于改口总片数时绝不画满。
+- 并发改口在 `BEGIN IMMEDIATE` 写事务内串行；升册另有同源兜底 +
+  `formal_messages.message_uid` 唯一约束，争用下不会出现两套完整标记。
+- 接口：
+  - `POST /api/cuts/cut05`：`{"action":"reproduce"}` 跑标准复现链
+    （默认 8 大片数收 6 片 → 改口 3）；`action=declare` 单步改口；
+    `action=verdict` 轮询；`action=contend` 多路争用演练；`action=meta` 契约。
+  - `GET /api/cuts/cut05/verdict/{session_key}`：改口轮询判定（返回实测延迟与预算 500ms）。
+  - `POST /api/cuts/cut05/contend`：N 路并发改口演练。
+- 前端「拼包预览」页新增三面同源进度条/旗标/拒收告警与「刀05 验收演习」面板。
+- 回归：`pytest tests/test_cut05.py`（13 例，含 HTTP、并发、旧亮旗修复、延迟预算）。
+
 ## 后端布局
 
 `backend/fragrelay/`：`app.py`、`db.py`、`auth.py`、`seed.py`、`burst/`（`fragment.py`、`bitmap.py` + 15 cuts）、`mesh/`、`coldfrag/`、`airperf/`、`relay/`、`routes/`、`cut_registry.py`

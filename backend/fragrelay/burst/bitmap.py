@@ -7,6 +7,7 @@ import sqlite3
 from typing import Any
 
 from backend.fragrelay import db
+from backend.fragrelay.burst import total_guard
 
 
 def _mask_bytes(total: int) -> int:
@@ -56,12 +57,27 @@ def mark_received(conn: sqlite3.Connection, session_id: int, seq_no: int, total:
     row = db.fetch_one(conn, "SELECT * FROM completeness_bitmaps WHERE session_id=?", (session_id,))
     if not row:
         return
-    mask = bytearray(row["received_mask"])
-    if seq_no >= total:
+    # cut05：位图总片数在创建时锁定。任何后续调用带入的不同 total 都属于
+    # 「中途改口」，绝不能用缩小后的 total 重算 received/complete 把完整旗点亮。
+    locked_total = int(row["total_fragments"])
+    if int(total) != locked_total:
+        mask_now = bytearray(row["received_mask"])
+        have = _count_bits(bytes(mask_now), locked_total)
+        if int(total) < max(have, int(row["received_count"])):
+            raise total_guard.TotalDeclarationError(
+                f"总片数改口为 {total} 小于已收 {have} 片，禁止标完整",
+                code=total_guard.VIOLATION_TOTAL_LT_RECEIVED,
+                declared_total=int(total),
+                authoritative_total=locked_total,
+                received_count=have,
+            )
+        raise ValueError(f"总片数与位图锁定值不一致：声明 {total} / 锁定 {locked_total}")
+    if seq_no < 0 or seq_no >= locked_total:
         raise ValueError("序号超出总片数")
+    mask = bytearray(row["received_mask"])
     _set_bit(mask, seq_no)
-    received = _count_bits(bytes(mask), total)
-    complete_flag = 1 if _is_complete(bytes(mask), total) else 0
+    received = _count_bits(bytes(mask), locked_total)
+    complete_flag = 1 if _is_complete(bytes(mask), locked_total) else 0
     db.execute(
         conn,
         """
@@ -74,29 +90,35 @@ def mark_received(conn: sqlite3.Connection, session_id: int, seq_no: int, total:
 
 
 def snapshot(conn: sqlite3.Connection, session_id: int) -> dict[str, Any]:
-    row = db.fetch_one(conn, "SELECT * FROM completeness_bitmaps WHERE session_id=?", (session_id,))
-    if not row:
-        sess = db.fetch_one(conn, "SELECT total_fragments FROM burst_sessions WHERE id=?", (session_id,))
-        total = int(sess["total_fragments"]) if sess else 0
+    """位图快照；齐套真值统一由 cut05 守卫的同源 verdict 派生。"""
+    verdict = total_guard.unified_verdict(conn, session_id)
+    if not verdict.get("found"):
         return {
             "session_id": session_id,
-            "total_fragments": total,
+            "total_fragments": 0,
             "received_count": 0,
             "is_complete": False,
-            "mask_hex": _empty_mask(total).hex() if total else "",
+            "mask_hex": "",
+            "missing": [],
         }
-    total = int(row["total_fragments"])
-    mask = bytes(row["received_mask"])
-    received = int(row["received_count"])
-    is_complete = _is_complete(mask, total) and received >= total
     return {
         "session_id": session_id,
-        "total_fragments": total,
-        "received_count": received,
-        "claimed_complete": bool(row["claimed_complete"]),
-        "is_complete": is_complete,
-        "mask_hex": mask.hex(),
-        "missing": missing_indices(mask, total),
+        "total_fragments": verdict["authoritative_total"],
+        "received_count": verdict["received_count"],
+        "claimed_complete": bool(verdict["claimed_complete"]),
+        "is_complete": verdict["is_complete"],
+        "mask_hex": verdict["mask_hex"],
+        "missing": verdict["missing"],
+        # —— cut05 三面同源：拼包预览进度面字段 ——
+        "progress_ratio": verdict["progress_ratio"],
+        "progress_percent": verdict["progress_percent"],
+        "progress_full": verdict["progress_full"],
+        "overflow": verdict["overflow"],
+        "violation": verdict["violation"],
+        "declared_total": verdict["declared_total"],
+        "accepted_declaration": verdict["accepted_declaration"],
+        "last_rejected": verdict["total_declaration"].get("last_rejected"),
+        "warning": verdict["preview_progress"]["warning"],
     }
 
 
@@ -142,5 +164,11 @@ def bitmap_summary_for_board(conn: sqlite3.Connection, limit: int = 30) -> list[
         item = db.row_to_dict(row) or {}
         item["is_complete"] = snap["is_complete"]
         item["missing"] = snap.get("missing", [])
+        item["progress_percent"] = snap.get("progress_percent")
+        item["progress_full"] = snap.get("progress_full")
+        item["overflow"] = snap.get("overflow", False)
+        item["violation"] = snap.get("violation")
+        item["accepted_declaration"] = snap.get("accepted_declaration", True)
+        item["warning"] = snap.get("warning")
         result.append(item)
     return result

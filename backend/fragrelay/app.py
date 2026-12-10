@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.fragrelay.cut_registry import list_cuts, mount_cut_routes
+from backend.fragrelay.burst.cuts import cut05_total_lt_received as cut05_module
 from backend.fragrelay.routes.api import router as api_router
 from backend.fragrelay.seed import bootstrap_database
 
@@ -26,6 +27,8 @@ app.include_router(api_router)
 cuts_router = __import__("fastapi").APIRouter(prefix="/api", tags=["cuts"])
 mount_cut_routes(cuts_router)
 app.include_router(cuts_router)
+# cut05 甲路径专用轮询/争用路由：/api/cuts/cut05/verdict/{key}、/api/cuts/cut05/contend
+app.include_router(cut05_module.router, prefix="/api/cuts", tags=["cuts"])
 
 if FRONTEND.exists():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND)), name="assets")

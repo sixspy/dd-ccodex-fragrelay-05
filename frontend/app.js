@@ -402,6 +402,12 @@ createApp({
     const previewKey = ref('MSG-SEED-001');
     const previewData = ref(null);
 
+    // cut05（fragrelay-05）甲路径验收演习：总片数小于已收 ⇒ 禁标完整
+    const cut05 = ref({ running: false, result: null, error: '' });
+    const cut05PollKey = ref('');
+    const cut05Poll = ref(null);
+    const cut05PollMs = ref(null);
+
     const burstForm = ref({
       session_key: 'MSG-LIVE-' + Date.now(),
       seq_no: 0,
@@ -493,6 +499,119 @@ createApp({
       return bm.missing.join(',');
     }
 
+    // ---- cut05 三面同源展示辅助：进度只按权威总片数计算，封顶 100% ----
+    function previewProgressPercent(bm) {
+      if (!bm) return 0;
+      if (typeof bm.progress_percent === 'number') return Math.max(0, Math.min(100, bm.progress_percent));
+      const t = Number(bm.total_fragments || 0);
+      const r = Number(bm.received_count || 0);
+      if (t <= 0) return 0;
+      return Math.max(0, Math.min(100, Math.round((r / t) * 100)));
+    }
+
+    function previewBarClass(bm) {
+      if (!bm) return 'partial';
+      if (bm.is_complete && bm.progress_full) return 'full';
+      const rej = bm.last_rejected;
+      if (bm.violation === 'total_lt_received' || bm.overflow || bm.accepted_declaration === false
+          || (rej && rej.code === 'total_lt_received')) {
+        return 'violation';
+      }
+      return 'partial';
+    }
+
+    function previewFlagText(bm) {
+      if (!bm) return '无数据';
+      if (bm.is_complete) return '完整旗：亮（齐套）';
+      const rej = bm.last_rejected;
+      if ((bm.violation === 'total_lt_received' || bm.accepted_declaration === false)
+          || (rej && rej.code === 'total_lt_received')) {
+        return '完整旗：灭（改口总片数小于已收，已拒收）';
+      }
+      return '完整旗：灭（未齐套）';
+    }
+
+    function declarationText(bm) {
+      if (!bm) return '—';
+      const t = bm.total_fragments ?? 0;
+      const r = bm.received_count ?? 0;
+      const rej = bm.last_rejected;
+      if (bm.violation === 'total_lt_received' && bm.declared_total != null) {
+        return '权威 ' + t + ' · 已收 ' + r + ' · 被拒改口 ' + bm.declared_total;
+      }
+      if (rej && rej.code === 'total_lt_received') {
+        return '权威 ' + t + ' · 已收 ' + r + ' · 最近被拒改口 ' + rej.declared_total;
+      }
+      return '总片数 ' + t + ' · 已收 ' + r;
+    }
+
+    function previewWarning(bm) {
+      if (!bm) return '';
+      const rej = bm.last_rejected;
+      if (rej && rej.code === 'total_lt_received') {
+        return '对方改口总片数 ' + rej.declared_total + ' 小于已收 ' + (rej.received_count ?? bm.received_count)
+          + ' 片：声明已拒收，权威总片数仍为 ' + bm.total_fragments + '，完整旗熄灭，进度非满';
+      }
+      return bm.warning || '';
+    }
+
+    function cut05FaceRows(result) {
+      if (!result || !result.three_surfaces) return [];
+      const s = result.three_surfaces;
+      return [
+        { face: '总片数声明', state: s.total_declaration, ok: s.total_declaration.accepted === true || (result.path === 'A' && s.total_declaration.violation === 'total_lt_received'),
+          text: '权威 ' + s.total_declaration.authoritative_total + ' / 被拒改口 ' + (s.total_declaration.declared_total ?? '—') + ' / 已收 ' + s.total_declaration.received_count },
+        { face: '完整旗', state: s.complete_flag, ok: s.complete_flag.is_complete === false && Number(s.complete_flag.claimed_complete) === 0,
+          text: 'is_complete=' + s.complete_flag.is_complete + ' claimed=' + s.complete_flag.claimed_complete },
+        { face: '拼包预览进度', state: s.preview_progress, ok: s.preview_progress.progress_full === false && Number(s.preview_progress.progress_percent) < 100,
+          text: s.preview_progress.received_parts + '/' + s.preview_progress.expected_total + ' = ' + s.preview_progress.progress_percent + '%（非满）' },
+        { face: '正式报文册', state: s.formal_ledger, ok: Number(s.formal_ledger.count) === 0,
+          text: '本会话正式标记 ' + s.formal_ledger.count + ' 条' },
+      ];
+    }
+
+    async function runCut05Drill() {
+      cut05.value.running = true;
+      cut05.value.error = '';
+      try {
+        const res = await api('/api/cuts/cut05', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'reproduce' }),
+        });
+        cut05.value.result = res;
+        if (res.session_key) {
+          cut05PollKey.value = res.session_key;
+          previewKey.value = res.session_key;
+          await loadPreview();
+          await refreshFormal();
+        }
+      } catch (e) {
+        cut05.value.error = e.message || 'cut05 演习失败';
+      } finally {
+        cut05.value.running = false;
+      }
+    }
+
+    async function pollCut05Verdict() {
+      const key = (cut05PollKey.value || '').trim()
+        || (cut05.value.result && cut05.value.result.session_key)
+        || previewKey.value;
+      if (!key) {
+        cut05.value.error = '请输入要轮询的会话键';
+        return;
+      }
+      cut05.value.error = '';
+      cut05PollKey.value = key;
+      const t0 = performance.now();
+      try {
+        const v = await api('/api/cuts/cut05/verdict/' + encodeURIComponent(key));
+        cut05Poll.value = v;
+        cut05PollMs.value = Math.round((performance.now() - t0) * 100) / 100;
+      } catch (e) {
+        cut05.value.error = e.message || '轮询失败';
+      }
+    }
+
     async function loadPreview() {
       error.value = '';
       try {
@@ -566,8 +685,11 @@ createApp({
       token, page, operator, error, loading, loginForm, gateways,
       recentFrags, openSessions, bitmapBoard, formalList, coldData, airRows,
       previewKey, previewData, burstForm, navItems,
+      cut05, cut05PollKey, cut05Poll, cut05PollMs,
       doLogin, logout, submitBurst, refreshAll, loadPreview, PAGE_META,
       previewAssembledText, bitmapLabel, missingLabel,
+      previewProgressPercent, previewBarClass, previewFlagText, declarationText, previewWarning,
+      cut05FaceRows, runCut05Drill, pollCut05Verdict,
       fmtLatency_0, fmtLatency_1, fmtLatency_2,
     };
   },
@@ -645,22 +767,87 @@ createApp({
             <input v-model="previewKey" />
             <button class="primary" @click="loadPreview">加载预览</button>
             <div v-if="previewData" style="margin-top:16px">
-              <p>位图齐套： <span :class="['tag', (previewData.bitmap && previewData.bitmap.is_complete) ? 'ok' : 'warn']">
-                {{ bitmapLabel(previewData.bitmap) }}
-              </span></p>
+              <p class="face-line">
+                <span class="face-name">总片数声明</span>
+                <span class="tag" :class="(previewData.bitmap && previewData.bitmap.accepted_declaration === false) || (previewData.bitmap && previewData.bitmap.last_rejected) ? 'bad' : 'ok'">
+                  {{ declarationText(previewData.bitmap) }}
+                </span>
+              </p>
+              <p class="face-line">
+                <span class="face-name">完整旗</span>
+                <span class="tag" :class="(previewData.bitmap && previewData.bitmap.is_complete) ? 'ok' : ((previewData.bitmap && (previewData.bitmap.violation || previewData.bitmap.last_rejected)) ? 'bad' : 'warn')">
+                  {{ previewFlagText(previewData.bitmap) }}
+                </span>
+                <span class="tag muted-tag">{{ bitmapLabel(previewData.bitmap) }}</span>
+              </p>
+              <div v-if="previewWarning(previewData.bitmap)" class="guard-warn">⚠ {{ previewWarning(previewData.bitmap) }}</div>
+              <div class="progress-track" :class="previewBarClass(previewData.bitmap)">
+                <div class="progress-fill" :class="previewBarClass(previewData.bitmap)"
+                     :style="{ width: previewProgressPercent(previewData.bitmap) + '%' }"></div>
+                <span class="progress-label">{{ previewProgressPercent(previewData.bitmap) }}%</span>
+              </div>
+              <p class="sub">拼包进度按权威锁定总片数计算并封顶 100%；改口总片数小于已收时进度不得画满。</p>
               <div class="bitmap-bar">{{ (previewData.bitmap && previewData.bitmap.mask_hex) || '—' }}</div>
               <div class="preview-box">{{ previewAssembledText(previewData) }}</div>
             </div>
           </div>
+
+          <div class="card cut05-drill">
+            <h2>刀05 验收演习 · 总片数小于已收（当班选定甲路径，不许改口）</h2>
+            <p class="sub">复现链：先按较大总片数 <b>8</b> 收下 <b>6</b> 片（改口前完整旗灭）→ 对方把声明总片数改小为 <b>3</b>（小于已收 6）→ 守卫拒收改口、权威总片数不变、完整旗熄灭、正式报文册零增。三个假绿面与轮询判定同源。</p>
+            <button class="primary" :disabled="cut05.running" @click="runCut05Drill">{{ cut05.running ? '复现判定中…' : '运行 cut05 复现演习' }}</button>
+            <p v-if="cut05.error" class="tag bad" style="margin-top:10px;display:inline-block">{{ cut05.error }}</p>
+            <div v-if="cut05.result" class="cut05-result" style="margin-top:14px">
+              <p style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <span>会话键：<code>{{ cut05.result.session_key }}</code></span>
+                <span class="tag" :class="cut05.result.ok ? 'ok' : 'bad'">{{ cut05.result.ok ? '全部不变量通过' : '存在未通过项' }}</span>
+                <span class="tag" :class="cut05.result.latency.within_budget ? 'ok' : 'bad'">判定 {{ cut05.result.latency.decision_latency_ms }}ms / 预算 {{ cut05.result.latency.budget_ms }}ms</span>
+                <span class="tag" :class="cut05.result.invariants.ingest_channel_rejected ? 'ok' : 'bad'">主写通道改口 {{ cut05.result.invariants.ingest_channel_rejected ? '已拒收' : '未拒收' }}</span>
+              </p>
+              <div class="table-wrap">
+                <table class="data">
+                  <thead><tr><th>假绿面</th><th>终态（同一 verdict 派生）</th><th>结论</th></tr></thead>
+                  <tbody>
+                    <tr v-for="row in cut05FaceRows(cut05.result)" :key="row.face">
+                      <td>{{ row.face }}</td>
+                      <td>{{ row.text }}</td>
+                      <td><span class="tag" :class="row.ok ? 'ok' : 'bad'">{{ row.ok ? '同源一致·安全' : '仍假绿/不一致' }}</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="progress-track violation" style="margin-top:12px">
+                <div class="progress-fill violation"
+                     :style="{ width: (cut05.result.three_surfaces.preview_progress.progress_percent || 0) + '%' }"></div>
+                <span class="progress-label">{{ cut05.result.three_surfaces.preview_progress.progress_percent }}% · 非满</span>
+              </div>
+              <p class="sub" style="margin-top:8px">{{ cut05.result.note }}</p>
+            </div>
+            <div style="margin-top:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <input v-model="cut05PollKey" placeholder="轮询会话键（默认取上次演习）" style="flex:1;min-width:220px" />
+              <button class="primary" style="margin-top:0" @click="pollCut05Verdict">轮询判定</button>
+            </div>
+            <div v-if="cut05Poll" class="cut05-poll" style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+              <span class="tag" :class="cut05Poll.is_complete ? 'ok' : 'bad'">轮询完整旗：{{ cut05Poll.is_complete ? '亮' : '灭' }}</span>
+              <span class="tag warn">权威总片数 {{ cut05Poll.authoritative_total }} · 已收 {{ cut05Poll.received_count }} · 进度 {{ cut05Poll.progress_percent }}%</span>
+              <span class="tag" :class="cut05Poll.timing.within_budget ? 'ok' : 'bad'">HTTP 轮询往返 {{ cut05PollMs }}ms（判定 {{ cut05Poll.timing.decision_latency_ms }}ms）</span>
+              <span v-if="cut05Poll.total_declaration.last_rejected" class="tag bad">最近拒收改口 {{ cut05Poll.total_declaration.last_rejected.declared_total }}（{{ cut05Poll.total_declaration.last_rejected.code }}）</span>
+            </div>
+          </div>
+
           <div class="card">
             <h2>开窗会话</h2>
             <table class="data">
-              <thead><tr><th>会话</th><th>网关呼号</th><th>位图</th><th>缺失</th></tr></thead>
+              <thead><tr><th>会话</th><th>网关呼号</th><th>位图</th><th>进度</th><th>缺失</th></tr></thead>
               <tbody>
                 <tr v-for="s in openSessions" :key="s.id">
                   <td>{{ s.session_key }}</td>
                   <td>{{ s.callsign }}</td>
                   <td>{{ bitmapLabel(s.bitmap) }}</td>
+                  <td>
+                    <div class="mini-track"><div class="mini-fill" :class="previewBarClass(s.bitmap)" :style="{ width: previewProgressPercent(s.bitmap) + '%' }"></div></div>
+                    <span class="sub">{{ previewProgressPercent(s.bitmap) }}%</span>
+                  </td>
                   <td>{{ missingLabel(s.bitmap) }}</td>
                 </tr>
               </tbody>

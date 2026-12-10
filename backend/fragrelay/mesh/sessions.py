@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from backend.fragrelay import db
-from backend.fragrelay.burst import bitmap
+from backend.fragrelay.burst import bitmap, total_guard
 
 
 def open_or_get_session(
@@ -24,7 +24,22 @@ def open_or_get_session(
         if int(existing["gateway_id"]) != gateway_id:
             raise ValueError("会话已绑定其它网关")
         if int(existing["total_fragments"]) != total_fragments:
-            raise ValueError("总片数与已开会话不一致")
+            # cut05 甲路径：中途改口（尤其缩小到已收片数以下）必须走统一守卫——
+            # 独立事务落审计并校准完整旗（此处外层 ingest 事务随后整体回滚，
+            # 但守卫的审计/灭旗已独立提交），权威总片数绝不改写。
+            verdict = total_guard.apply_total_declaration(
+                session_key, int(total_fragments), source="burst_ingest"
+            )
+            decision = verdict.get("decision") or {}
+            raise total_guard.TotalDeclarationError(
+                decision.get("message")
+                or f"总片数与已开会话不一致：声明 {total_fragments} / 锁定 {existing['total_fragments']}",
+                code=decision.get("code", total_guard.VIOLATION_TOTAL_MISMATCH),
+                session_key=session_key,
+                declared_total=int(total_fragments),
+                authoritative_total=int(existing["total_fragments"]),
+                received_count=int(verdict.get("received_count", 0)),
+            )
         return existing
     sid = db.execute(
         conn,
